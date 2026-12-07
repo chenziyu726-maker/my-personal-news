@@ -1,0 +1,185 @@
+import os
+import time
+from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import feedparser
+import requests
+import trafilatura
+from openai import OpenAI
+
+# 1. 自动读取在 GitHub Secrets 中配置的密钥
+FEISHU_WEBHOOK = os.getenv("FEISHU_WEBHOOK")
+LLM_API_KEY = os.getenv("LLM_API_KEY")
+LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+}
+
+# 2. 优化扩容版全球新闻 RSS 源
+RSS_FEEDS = {
+    # 宏观与财经
+    "Reuters Markets": "https://news.google.com/rss/search?q=when:24h+allinurl:reuters.com/markets&ceid=US:en&hl=en-US&gl=US",
+    "Bloomberg": "https://news.google.com/rss/search?q=when:24h+allinurl:bloomberg.com&ceid=US:en&hl=en-US&gl=US",
+    "WSJ Markets": "https://feeds.a.dj.com/rss/RSSMarketsMain.xml",
+    "CNBC Top News": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+    "CNBC Finance": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
+    "Yahoo Finance": "https://finance.yahoo.com/news/rssindex",
+    # 国际政经
+    "BBC World": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "BBC Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
+    # 科技与 AI
+    "TechCrunch": "https://techcrunch.com/feed/",
+    "The Verge": "https://www.theverge.com/rss/index.xml",
+    "Ars Technica": "https://feeds.arstechnica.com/arstechnica/index",
+    "MIT Tech Review": "https://www.technologyreview.com/feed/",
+    "Hacker News": "https://hnrss.org/frontpage"
+}
+
+
+def extract_full_text(url: str, fallback_summary: str) -> str:
+    """严格控制超时的正文提取：优先直连+trafilatura，失败时用 Jina 兜底"""
+    content = ""
+    # 1. 用 requests 替代 trafilatura.fetch_url，严格限制 6 秒超时
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=6)
+        if resp.status_code == 200 and resp.text:
+            content = trafilatura.extract(resp.text) or ""
+    except Exception:
+        pass
+
+    # 2. 兜底：若正文过短且不是 Google News 跳转链，尝试 Jina Reader（限制 8 秒超时）
+    if len(content) < 200 and "news.google.com" not in url:
+        try:
+            jina_resp = requests.get(f"https://r.jina.ai/{url}", headers=HEADERS, timeout=8)
+            if jina_resp.status_code == 200 and len(jina_resp.text) > 200:
+                content = jina_resp.text
+        except Exception:
+            pass
+
+    final_text = content if len(content) >= 100 else fallback_summary
+    return final_text[:2500]
+
+
+def fetch_single_article(task):
+    source, title, link, summary = task
+    content = extract_full_text(link, summary)
+    return f"【来源】{source}\n【标题】{title}\n【链接】{link}\n【正文内容】{content}\n"
+
+
+def fetch_rss_tasks(source_url):
+    source, url = source_url
+    tasks = []
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=8)
+        feed = feedparser.parse(resp.content)
+        for entry in feed.entries[:4]:
+            tasks.append((source, entry.title, entry.link, entry.get("summary", "")))
+    except Exception as e:
+        print(f"抓取 RSS {source} 失败: {e}", flush=True)
+    return tasks
+
+
+def fetch_and_summarize() -> str:
+    t0 = time.time()
+    print("1/3 开始并发抓取 RSS 列表...", flush=True)
+
+    # 并发抓取所有 RSS 源
+    all_tasks = []
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        futures = [executor.submit(fetch_rss_tasks, item) for item in RSS_FEEDS.items()]
+        for future in as_completed(futures):
+            all_tasks.extend(future.result())
+
+    print(f"共获取 {len(all_tasks)} 篇文章链接，开始并发提取正文...", flush=True)
+
+    # 并发抓取所有文章正文（12 线程同时跑，大幅提速）
+    raw_news_list = []
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        futures = [executor.submit(fetch_single_article, task) for task in all_tasks]
+        for future in as_completed(futures):
+            try:
+                raw_news_list.append(future.result())
+            except Exception:
+                pass
+
+    print(f"2/3 正文提取完成（耗时 {time.time() - t0:.1f}s），正在调用大模型生成内参...", flush=True)
+    combined_text = "\n---\n".join(raw_news_list)
+
+    prompt = (
+        "你是一位资深的全球宏观财经、科技与国际新闻主编。请将以下抓取到的英文实时新闻整理成一份高信息密度的深度中文情报内参。\n\n"
+        "【核心内容要求】：\n"
+        "1. 数量与均衡：精选 20 到 24 条高价值新闻，注意兼顾不同媒体来源，避免全部集中在单一媒体。\n"
+        "2. 内容深度（重点）：每条新闻字数控制在 180-250 字，必须包含以下三个层次：\n"
+        "   - 核心事实与数据：明确时间、主体、关键财务/市场数据、涨跌幅或具体政策条款。\n"
+        "   - 背景与深层逻辑：交代事件起因、背后涉及的机构博弈或行业大趋势。\n"
+        "   - 潜在影响：分析对金融市场、相关产业链或竞争格局的后续影响。\n\n"
+        "【飞书卡片严格排版规范（必须遵守）】：\n"
+        "1. 严禁使用 #、##、### 等 Markdown 标题符号！板块标题请直接使用加粗格式。\n"
+        "2. 严禁在原文链接外加反引号！每条新闻末尾必须严格使用标准超链接格式：[原文链接](实际URL)（来源媒体名称）\n"
+        "3. 请按以下四个板块分类，每个板块 5-6 条新闻；**每个板块之间必须独占一行输出分隔符 `---SPLIT---`**（用于程序自动分条推送）：\n"
+        "   **📈 【全球宏观与金融市场】**\n"
+        "   **🤖 【硬核科技与AI前沿】**\n"
+        "   **🏢 【商业巨头与产业动态】**\n"
+        "   **🌍 【国际政经要闻】**\n\n"
+        f"待处理的新闻素材如下：\n{combined_text}"
+    )
+
+    client = OpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL)
+    response = client.chat.completions.create(
+        model="qwen-plus",
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.3,
+        max_tokens=8000
+    )
+    print(f"3/3 大模型生成完成（总耗时 {time.time() - t0:.1f}s），准备推送飞书...", flush=True)
+    return response.choices[0].message.content
+
+
+def send_to_feishu(summary_markdown: str):
+    """按板块拆分并二次限长切分，彻底解决飞书字符超限截断问题"""
+    bj_time = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    sections = [s.strip() for s in summary_markdown.split("---SPLIT---") if s.strip()]
+
+    chunks = []
+    for sec in sections:
+        if len(sec) <= 2800:
+            chunks.append(sec)
+        else:
+            lines = sec.split("\n")
+            temp = ""
+            for line in lines:
+                if len(temp) + len(line) > 2800:
+                    chunks.append(temp.strip())
+                    temp = line + "\n"
+                else:
+                    temp += line + "\n"
+            if temp.strip():
+                chunks.append(temp.strip())
+
+    total = len(chunks)
+    for idx, chunk in enumerate(chunks, start=1):
+        payload = {
+            "msg_type": "interactive",
+            "card": {
+                "header": {
+                    "title": {
+                        "tag": "plain_text",
+                        "content": f"🌍 全球财经与科技深度内参 ({bj_time}) [{idx}/{total}]"
+                    },
+                    "template": "blue"
+                },
+                "elements": [
+                    {"tag": "markdown", "content": chunk}
+                ]
+            }
+        }
+        resp = requests.post(FEISHU_WEBHOOK, json=payload, timeout=15)
+        print(f"发送第 {idx}/{total} 条结果: {resp.status_code} - {resp.text}", flush=True)
+        if idx < total:
+            time.sleep(1.5)
+
+
+if __name__ == "__main__":
+    summary = fetch_and_summarize()
+    send_to_feishu(summary)
